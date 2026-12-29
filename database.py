@@ -1,9 +1,13 @@
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 import sys
+
+OMDB_DAILY_LIMIT = 1000
+_quota_lock = threading.Lock()
 
 BASE_DIR = Path(__file__).resolve().parent
 if getattr(sys, "frozen", False):
@@ -24,6 +28,7 @@ NEW_COLUMNS = {
     "is_favorite": "INTEGER NOT NULL DEFAULT 0",
     "watched": "INTEGER NOT NULL DEFAULT 0",
     "my_rating": "INTEGER",
+    "rating_source": "TEXT",
 }
 
 SCHEMA = """
@@ -55,7 +60,8 @@ CREATE TABLE IF NOT EXISTS movies (
     resolution TEXT,
     is_favorite INTEGER NOT NULL DEFAULT 0,
     watched INTEGER NOT NULL DEFAULT 0,
-    my_rating INTEGER
+    my_rating INTEGER,
+    rating_source TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -269,3 +275,76 @@ def delete_setting(key: str):
     conn.execute("DELETE FROM settings WHERE key = ?", (key,))
     conn.commit()
     conn.close()
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _read_quota_unlocked() -> dict:
+    today = _utc_today()
+    settings = get_settings()
+    stored_date = settings.get("omdb_quota_date") or ""
+    used = int(settings.get("omdb_quota_used") or 0) if stored_date == today else 0
+    exhausted = settings.get("omdb_exhausted_date") == today or used >= OMDB_DAILY_LIMIT
+    remaining = 0 if exhausted else max(0, OMDB_DAILY_LIMIT - used)
+    return {
+        "date": today,
+        "used": used,
+        "limit": OMDB_DAILY_LIMIT,
+        "remaining": remaining,
+        "exhausted": exhausted,
+    }
+
+
+def get_omdb_quota() -> dict:
+    """Return today's OMDb API usage & remaining free-tier quota."""
+    with _quota_lock:
+        return _read_quota_unlocked()
+
+
+def record_omdb_request() -> dict:
+    """Increment today's OMDb API request counter in SQLite."""
+    with _quota_lock:
+        q = _read_quota_unlocked()
+        new_used = q["used"] + 1
+        conn = get_connection()
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('omdb_quota_date', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (q["date"],),
+        )
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('omdb_quota_used', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(new_used),),
+        )
+        conn.commit()
+        conn.close()
+        exhausted = q["exhausted"] or new_used >= OMDB_DAILY_LIMIT
+        return {
+            "date": q["date"],
+            "used": new_used,
+            "limit": OMDB_DAILY_LIMIT,
+            "remaining": 0 if exhausted else max(0, OMDB_DAILY_LIMIT - new_used),
+            "exhausted": exhausted,
+        }
+
+
+def mark_omdb_exhausted() -> dict:
+    """Mark today's OMDb quota as exhausted (e.g. after HTTP 401 limit reached)."""
+    with _quota_lock:
+        today = _utc_today()
+        set_settings("omdb_exhausted_date", today)
+        q = _read_quota_unlocked()
+        q["exhausted"] = True
+        q["remaining"] = 0
+        return q
+
+
+def clear_omdb_exhausted() -> None:
+    """Clear today's exhausted flag (e.g. when user saves a new OMDb API key)."""
+    with _quota_lock:
+        delete_setting("omdb_exhausted_date")
+        set_settings("omdb_quota_date", _utc_today())
+        set_settings("omdb_quota_used", "0")

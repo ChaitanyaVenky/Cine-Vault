@@ -11,7 +11,7 @@ const prefs = Object.assign(
 );
 const savePrefs = () => localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
 
-const S = { items: [], moods: [], moodMap: {}, stats: {}, folder: "", missing: 0, hasKeys: false, query: "", closed: new Set(), heroKey: null, filtered: [], loaded: false };
+const S = { items: [], moods: [], moodMap: {}, stats: {}, folder: "", missing: 0, hasKeys: false, quota: null, query: "", closed: new Set(), heroKey: null, filtered: [], loaded: false };
 
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
@@ -34,9 +34,68 @@ const tier = (r) => (r == null ? "gray" : r >= 8 ? "gold" : r >= 7 ? "green" : r
 const mood = (it) => S.moodMap[it.mood] || S.moodMap.other;
 const runtimeTxt = (m) => (m ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m` : "");
 
-function ring(rating, big = false) {
+function ring(rating, big = false, source = null) {
   const off = rating == null ? 113.1 : 113.1 * (1 - rating / 10);
-  return `<div class="ring ${tier(rating)} ${big ? "big" : ""}" style="--off:${off}" title="IMDb rating"><svg viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg><span>${rating == null ? "–" : rating.toFixed(1)}</span></div>`;
+  const label = source === "tmdb" ? "TMDb rating" : "IMDb rating";
+  return `<div class="ring ${tier(rating)} ${big ? "big" : ""}" style="--off:${off}" title="${label}"><svg viewBox="0 0 44 44"><circle class="bg" cx="22" cy="22" r="18"/><circle class="fg" cx="22" cy="22" r="18"/></svg><span>${rating == null ? "–" : rating.toFixed(1)}</span></div>`;
+}
+
+function renderQuota() {
+  const q = S.quota;
+  const pill = $("#quota-pill");
+  if (!pill || !q) return;
+  const rem = q.omdb_remaining ?? 0;
+  const lim = q.omdb_limit ?? 1000;
+  const hasOmdb = q.has_omdb;
+  const hasTmdb = q.has_tmdb;
+  let cls = "quota-pill";
+  let text = "";
+  if (hasOmdb) {
+    if (q.omdb_exhausted || rem === 0) {
+      cls += hasTmdb ? " warn" : " err";
+      text = hasTmdb ? "OMDb 0 left · TMDb ∞" : `OMDb 0/${lim} left`;
+    } else if (rem <= 150) {
+      cls += " warn";
+      text = `OMDb ${rem.toLocaleString()}/${lim.toLocaleString()} left` + (hasTmdb ? " · TMDb ∞" : "");
+    } else {
+      text = `OMDb ${rem.toLocaleString()}/${lim.toLocaleString()} left` + (hasTmdb ? " · TMDb ∞" : "");
+    }
+  } else if (hasTmdb) {
+    text = "TMDb Unlimited";
+  } else {
+    cls += " err";
+    text = "API key needed";
+  }
+  if (S.missing > 0) text += ` · ${S.missing} queued`;
+  pill.className = cls;
+  pill.innerHTML = `<span class="qdot"></span><span>${esc(text)}</span>`;
+  pill.hidden = !S.loaded;
+
+  const badge = $("#lib-quota-badge");
+  const grid = $("#lib-quota-grid");
+  if (badge && grid) {
+    if (hasTmdb && (!hasOmdb || q.omdb_exhausted)) {
+      badge.className = "badge ok";
+      badge.textContent = "TMDb unlimited active";
+    } else if (hasOmdb && q.omdb_exhausted) {
+      badge.className = "badge off";
+      badge.textContent = "OMDb limit reached";
+    } else if (hasOmdb) {
+      badge.className = rem <= 150 ? "badge req" : "badge ok";
+      badge.textContent = `${rem.toLocaleString()} OMDb left`;
+    } else {
+      badge.className = "badge off";
+      badge.textContent = "No API key";
+    }
+    const omdbCls = !hasOmdb ? "" : (q.omdb_exhausted || rem === 0) ? "err" : rem <= 150 ? "warn" : "ok";
+    const omdbVal = hasOmdb ? `${rem.toLocaleString()} / ${lim.toLocaleString()}` : "Not set";
+    const queueVal = S.missing > 0 ? `${S.missing.toLocaleString()} left` : "All rated";
+    const tmdbVal = hasTmdb ? "Unlimited" : "Add key";
+    grid.innerHTML =
+      `<div class="q-stat"><small>OMDb left today</small><b class="${omdbCls}">${esc(omdbVal)}</b></div>` +
+      `<div class="q-stat"><small>TMDb fallback</small><b class="${hasTmdb ? "ok" : "warn"}">${esc(tmdbVal)}</b></div>` +
+      `<div class="q-stat"><small>Queue pending</small><b class="${S.missing > 0 ? "warn" : "ok"}">${esc(queueVal)}</b></div>`;
+  }
 }
 
 /* ------------------------------------------------------------- filtering */
@@ -99,7 +158,7 @@ function cardHTML(it, i) {
   const m = mood(it);
   const sub = [it.year, it.genres[0], it.kind === "series" ? `${it.seasons} season${it.seasons > 1 ? "s" : ""}` : runtimeTxt(it.runtime)].filter(Boolean).join(" · ");
   return `<article class="card ${it.watched ? "watched" : ""}" data-key="${esc(it.key)}" style="--c:${m.color};--i:${Math.min(i, 60)}" tabindex="0">
-    ${ring(it.rating)}
+    ${ring(it.rating, false, it.rating_source)}
     <div class="txt"><h3>${esc(it.title)}</h3><div class="sub">${esc(sub) || "&nbsp;"}</div></div>
     <div class="flags">${it.favorite ? icon("heart") : ""}${it.watched ? icon("check") : ""}</div>
   </article>`;
@@ -180,7 +239,7 @@ function renderHero(shuffle = false) {
       <div class="meta"><span class="dot" style="--c:${m.color}"></span><span>${esc(m.label)}</span>${it.year ? `<span>· ${it.year}</span>` : ""}${it.runtime ? `<span>· ${runtimeTxt(it.runtime)}</span>` : ""}${it.genres.length ? `<span>· ${esc(it.genres.slice(0, 3).join(", "))}</span>` : ""}</div>
       <p>${esc(it.plot || "No synopsis available yet.")}</p>
       <div class="btns"><button class="btn filled" data-hero="details">Details</button><button class="btn outlined" data-hero="shuffle">${icon("shuffle")}Another one</button></div>
-    </div>${ring(it.rating, true)}`;
+    </div>${ring(it.rating, true, it.rating_source)}`;
   if (changed) { el.classList.remove("swap"); void el.offsetWidth; el.classList.add("swap"); }
 }
 
@@ -218,9 +277,10 @@ function openDetail(key) {
   currentKey = key;
   const m = mood(it);
   const fact = (l, v) => (v ? `<div class="fact"><small>${l}</small><div>${esc(v)}</div></div>` : "");
+  const srcLabel = it.rating == null ? "" : it.rating_source === "tmdb" ? "TMDb" : "IMDb";
   $("#detail-body").innerHTML = `
-    <div class="d-head">${ring(it.rating, true)}<div><h2 id="d-title">${esc(it.title)}</h2>
-      <div class="d-sub"><span class="dot" style="--c:${m.color}"></span><span>${esc(m.label)}</span>${it.year ? `<span>· ${it.year}</span>` : ""}${it.runtime ? `<span>· ${runtimeTxt(it.runtime)}</span>` : ""}${it.kind === "series" ? `<span>· ${it.seasons} season(s), ${it.episode_count} episodes</span>` : ""}${it.votes ? `<span>· ${Number(it.votes).toLocaleString()} votes</span>` : ""}</div></div></div>
+    <div class="d-head">${ring(it.rating, true, it.rating_source)}<div><h2 id="d-title">${esc(it.title)}</h2>
+      <div class="d-sub"><span class="dot" style="--c:${m.color}"></span><span>${esc(m.label)}</span>${srcLabel ? `<span>· ${srcLabel}</span>` : ""}${it.year ? `<span>· ${it.year}</span>` : ""}${it.runtime ? `<span>· ${runtimeTxt(it.runtime)}</span>` : ""}${it.kind === "series" ? `<span>· ${it.seasons} season(s), ${it.episode_count} episodes</span>` : ""}${it.votes ? `<span>· ${Number(it.votes).toLocaleString()} votes</span>` : ""}</div></div></div>
     <div class="tags">${it.genres.map((g) => `<span class="tag">${esc(g)}</span>`).join("")}</div>
     <p class="d-plot">${esc(it.plot || "No synopsis available.")}</p>
     <div class="facts">${fact("Director", it.director)}${fact("Cast", it.actors)}${fact("Quality", it.resolution)}${fact("File", it.path)}</div>
@@ -318,14 +378,14 @@ for (const [id, key] of [["#t-unwatched", "unwatched"], ["#t-fav", "fav"]]) {
 $("#btn-surprise").addEventListener("click", () => { if (!S.filtered.length) return toast("Nothing to pick from yet"); renderHero(true); window.scrollTo({ top: 0, behavior: "smooth" }); });
 
 /* ------------------------------------------------------------- first-run API key setup */
-function showSetup() { showModal("#setup"); setTimeout(() => $("#s-omdb").focus(), 50); }
+function showSetup() { showModal("#setup"); setTimeout(() => $("#s-tmdb").focus(), 50); }
 $("#s-save").addEventListener("click", async () => {
-  const omdb = $("#s-omdb").value.trim(), err = $("#s-error"), btn = $("#s-save");
+  const omdb = $("#s-omdb").value.trim(), tmdb = $("#s-tmdb").value.trim(), err = $("#s-error"), btn = $("#s-save");
   err.hidden = true;
-  if (!omdb && !S.hasKeys) { err.textContent = "Enter your OMDb key to continue. It's free — use the “Get free key” button."; err.hidden = false; return; }
+  if (!omdb && !tmdb && !S.hasKeys) { err.textContent = "Enter at least one free key (TMDb for unlimited ratings, or OMDb for IMDb ratings)."; err.hidden = false; return; }
   btn.disabled = true; btn.textContent = "Checking key…";
   try {
-    await api("/api/settings", { omdb, tmdb: $("#s-tmdb").value });
+    await api("/api/settings", { omdb, tmdb });
     S.hasKeys = true;
     $("#setup").hidden = true; document.body.style.overflow = "";
     toast("Keys saved");
@@ -335,22 +395,26 @@ $("#s-save").addEventListener("click", async () => {
   btn.disabled = false; btn.textContent = "Save and continue";
 });
 $("#s-omdb").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#s-save").click(); });
+$("#s-tmdb").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#s-save").click(); });
 
 /* ------------------------------------------------------------- library dialog */
 async function openLibrary() {
   $("#folder").value = S.folder;
   try {
     const s = await api("/api/settings");
+    if (s.quota) { S.quota = s.quota; renderQuota(); }
     for (const k of ["omdb", "tmdb"]) { const tag = $(`#${k}-state`); tag.textContent = s[`${k}_set`] ? "saved" : "not set"; tag.className = "badge " + (s[`${k}_set`] ? "ok" : "off"); $(`#${k}`).value = s[k] || ""; $(`#${k}`).type = "password"; }
     $("#btn-show-keys").textContent = "Show keys";
   } catch {}
   const mb = $("#btn-missing");
   mb.hidden = !S.missing;
   mb.textContent = `Fetch missing info (${S.missing})`;
+  renderQuota();
   showModal("#library");
 }
 $("#btn-library").addEventListener("click", openLibrary);
 $("#btn-welcome").addEventListener("click", openLibrary);
+$("#quota-pill").addEventListener("click", openLibrary);
 $("#btn-browse").addEventListener("click", async () => {
   const b = $("#btn-browse"); b.disabled = true;
   const orig = b.innerHTML;
@@ -383,14 +447,28 @@ async function pollScan() {
   $("#btn-scan").disabled = true;
   for (;;) {
     const s = await api("/api/scan/status");
+    if (s.quota) { S.quota = s.quota; renderQuota(); }
     $("#bar").style.width = (s.total ? Math.round((s.done / s.total) * 100) : 4) + "%";
     $("#progress-msg").textContent = `${s.message}${s.total ? ` (${s.done}/${s.total})` : ""}`;
+    const ps = $("#progress-stats");
+    if (ps) {
+      const chips = [];
+      if (s.total) chips.push(`<span>Rated <b>${s.matched || 0}</b></span>`);
+      if (s.unmatched) chips.push(`<span>Unmatched <b>${s.unmatched}</b></span>`);
+      if (s.errors) chips.push(`<span>Errors <b>${s.errors}</b></span>`);
+      if (s.remaining) chips.push(`<span>Queue left <b>${s.remaining}</b></span>`);
+      if (s.quota) {
+        if (s.quota.has_omdb) chips.push(`<span>OMDb left <b>${s.quota.omdb_remaining}/${s.quota.omdb_limit}</b></span>`);
+        if (s.quota.has_tmdb) chips.push(`<span>TMDb <b>∞</b></span>`);
+      }
+      ps.innerHTML = chips.join("");
+    }
     if (!s.running) { toast(s.message); break; }
     await new Promise((r) => setTimeout(r, 600));
   }
   polling = false;
   $("#btn-scan").disabled = false;
-  setTimeout(() => ($("#progress").hidden = true), 1200);
+  setTimeout(() => ($("#progress").hidden = true), 1800);
   await load();
   closeModals();
 }
@@ -398,9 +476,10 @@ async function pollScan() {
 /* ------------------------------------------------------------- boot */
 async function load() {
   const d = await api("/api/library");
-  Object.assign(S, { items: d.items, moods: d.moods, stats: d.stats, folder: d.folder, missing: d.missing, hasKeys: d.has_keys, loaded: true });
+  Object.assign(S, { items: d.items, moods: d.moods, stats: d.stats, folder: d.folder, missing: d.missing, hasKeys: d.has_keys, quota: d.quota || null, loaded: true });
   S.moodMap = Object.fromEntries(d.moods.map((m) => [m.key, m]));
   if (prefs.mood !== "all" && !S.moodMap[prefs.mood]) prefs.mood = "all";
+  renderQuota();
   render();
 }
 load().then(() => { if (!S.hasKeys) showSetup(); }).catch((e) => toast("Failed to load: " + e.message));

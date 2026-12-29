@@ -6,7 +6,15 @@ import sqlite3
 from dotenv import load_dotenv
 import httpx
 
-from database import POSTER_DIR, get_connection, get_settings, update_movie
+from database import (
+    POSTER_DIR,
+    get_connection,
+    get_omdb_quota,
+    get_settings,
+    mark_omdb_exhausted,
+    record_omdb_request,
+    update_movie,
+)
 from scanner import _clean_title_string, _parse_clean_parent
 
 load_dotenv()
@@ -17,7 +25,7 @@ TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
 
 SERIES_META_FIELDS = [
     "status", "error_message", "imdb_id", "title", "year", "imdb_rating", "imdb_votes",
-    "genres", "plot", "director", "actors", "runtime", "poster_local_path",
+    "genres", "plot", "director", "actors", "runtime", "poster_local_path", "rating_source",
 ]
 
 # Standard TMDb genre IDs used when falling back to TMDb search results.
@@ -159,11 +167,16 @@ def _tmdb_search(title: str, year, media_type: str, api_key: str, client: httpx.
             pass
     genre_names = [TMDB_GENRES[gid] for gid in (hit.get("genre_ids") or []) if gid in TMDB_GENRES]
     date_str = hit.get("first_air_date") if media_type == "tv" else hit.get("release_date")
+    raw_vote = _to_float(hit.get("vote_average"))
+    tmdb_rating = round(raw_vote, 1) if raw_vote and raw_vote > 0 else None
+    tmdb_votes = _to_int(hit.get("vote_count")) if tmdb_rating is not None else None
     return {
         "tmdb_id": tmdb_id,
         "imdb_id": imdb_id,
         "title": _na(hit.get("name") if media_type == "tv" else hit.get("title")),
         "year": _to_int((date_str or "")[:4]),
+        "rating": tmdb_rating,
+        "votes": tmdb_votes,
         "plot": _na(hit.get("overview")),
         "genres": ", ".join(genre_names) or None,
         "poster_path": _na(hit.get("poster_path")),
@@ -269,9 +282,12 @@ def _omdb_params(title, year, media_type, keys, imdb_id=None) -> dict:
 
 def _query_omdb(params: dict, client: httpx.Client | None = None) -> dict:
     getter = client.get if client is not None else httpx.get
-    response = getter(OMDB_BASE, params=params, timeout=20.0)
-    response.raise_for_status()
-    return response.json()
+    try:
+        response = getter(OMDB_BASE, params=params, timeout=20.0)
+        response.raise_for_status()
+        return response.json()
+    finally:
+        record_omdb_request()
 
 
 def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
@@ -294,10 +310,11 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
     mapped = {"matched": False}
     tmdb_hit = None
     omdb_error = None
+    omdb_exhausted = get_omdb_quota()["exhausted"]
 
     # 1. Try OMDb directly (by IMDb ID if known, otherwise title + year, then title only,
-    #    then cleaned title / parent-folder title fallbacks).
-    if keys.get("omdb"):
+    #    then cleaned title / parent-folder title fallbacks). Skip if daily quota is already hit.
+    if keys.get("omdb") and not omdb_exhausted:
         candidates: list[tuple[str | None, int | None]] = []
         if not explicit_imdb:
             candidates.append((title, year))
@@ -334,20 +351,29 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
                         break
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
-                msg = "OMDb daily limit reached or key rejected"
-                update_movie(row["id"], {"status": "error", "error_message": msg})
-                return {"id": row["id"], "status": "error", "error_message": msg, "auth_failed": True}
-            omdb_error = f"OMDb request failed: {exc}"
+                mark_omdb_exhausted()
+                omdb_exhausted = True
+                if not keys.get("tmdb"):
+                    msg = "OMDb daily limit reached or key rejected"
+                    update_movie(row["id"], {"status": "error", "error_message": msg})
+                    return {"id": row["id"], "status": "error", "error_message": msg, "auth_failed": True}
+                omdb_error = "OMDb daily limit reached"
+            else:
+                omdb_error = f"OMDb request failed: {exc}"
+    elif keys.get("omdb") and omdb_exhausted and not keys.get("tmdb"):
+        msg = "OMDb daily limit reached (resets tomorrow UTC). Add a free TMDb key for unlimited ratings."
+        update_movie(row["id"], {"status": "error", "error_message": msg})
+        return {"id": row["id"], "status": "error", "error_message": msg, "auth_failed": True}
 
-    # 2. If OMDb missed (e.g. missing punctuation/apostrophe or regional release),
-    #    use TMDb fuzzy search to resolve the IMDb ID, then fetch official IMDb rating from OMDb.
+    # 2. If OMDb missed, is exhausted, or wasn't provided:
+    #    use TMDb search (unlimited free-tier!) to resolve metadata, rating & IMDb ID.
     if not mapped.get("matched") and keys.get("tmdb") and title:
         try:
             tmdb_hit = _tmdb_search(title, year, media_type, keys["tmdb"], client=client)
         except Exception:
             tmdb_hit = None
 
-        if tmdb_hit and tmdb_hit.get("imdb_id") and keys.get("omdb") and not omdb_error:
+        if tmdb_hit and tmdb_hit.get("imdb_id") and keys.get("omdb") and not omdb_error and not omdb_exhausted:
             try:
                 data = _query_omdb(
                     _omdb_params(title, year, media_type, keys, imdb_id=tmdb_hit["imdb_id"]),
@@ -356,10 +382,11 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
                 mapped = map_omdb_response(data)
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
-                    msg = "OMDb daily limit reached or key rejected"
-                    update_movie(row["id"], {"status": "error", "error_message": msg})
-                    return {"id": row["id"], "status": "error", "error_message": msg, "auth_failed": True}
-                omdb_error = f"OMDb request failed: {exc}"
+                    mark_omdb_exhausted()
+                    omdb_exhausted = True
+                    omdb_error = "OMDb daily limit reached"
+                else:
+                    omdb_error = f"OMDb request failed: {exc}"
 
     # If neither OMDb nor TMDb matched:
     if not mapped.get("matched") and not tmdb_hit:
@@ -370,16 +397,23 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
         update_movie(row["id"], {"status": "unmatched", "error_message": error_message})
         return {"id": row["id"], "status": "unmatched", "error_message": error_message}
 
-    # Merge OMDb (preferred for IMDb rating) + TMDb (fallback for missing plot/genres/poster).
+    # Merge OMDb (preferred for IMDb rating) + TMDb (unlimited fallback for rating/plot/genres/poster).
     imdb_id = mapped.get("imdb_id") or (tmdb_hit.get("imdb_id") if tmdb_hit else None)
     tmdb_poster_path = tmdb_hit.get("poster_path") if tmdb_hit else None
     final_title = mapped.get("title") or (tmdb_hit.get("title") if tmdb_hit else None) or title
     final_year = mapped.get("year") or (tmdb_hit.get("year") if tmdb_hit else None) or year
     final_genres = mapped.get("genres") or (tmdb_hit.get("genres") if tmdb_hit else None)
     final_plot = mapped.get("plot") or (tmdb_hit.get("plot") if tmdb_hit else None)
+    final_rating = mapped.get("imdb_rating")
+    final_votes = mapped.get("imdb_votes")
+    rating_source = "imdb" if final_rating is not None else None
+    if final_rating is None and tmdb_hit and tmdb_hit.get("rating") is not None:
+        final_rating = tmdb_hit.get("rating")
+        final_votes = tmdb_hit.get("votes")
+        rating_source = "tmdb"
 
-    # Fill missing plot from TMDb /find if OMDb matched without a synopsis.
-    if (not final_plot or not tmdb_poster_path) and imdb_id and keys.get("tmdb") and not tmdb_hit:
+    # Fill missing plot/poster/rating from TMDb /find if OMDb matched with gaps.
+    if (not final_plot or not tmdb_poster_path or final_rating is None) and imdb_id and keys.get("tmdb") and not tmdb_hit:
         try:
             found = _tmdb_find_by_imdb(str(imdb_id), media_type, keys["tmdb"], client=client)
             if found:
@@ -390,6 +424,12 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
                 if not final_genres:
                     g_names = [TMDB_GENRES[g] for g in (found.get("genre_ids") or []) if g in TMDB_GENRES]
                     final_genres = ", ".join(g_names) or None
+                if final_rating is None:
+                    raw_vote = _to_float(found.get("vote_average"))
+                    if raw_vote and raw_vote > 0:
+                        final_rating = round(raw_vote, 1)
+                        final_votes = _to_int(found.get("vote_count"))
+                        rating_source = "tmdb"
         except Exception:
             pass
 
@@ -414,8 +454,9 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
             "imdb_id": imdb_id,
             "title": final_title,
             "year": final_year,
-            "imdb_rating": mapped.get("imdb_rating"),
-            "imdb_votes": mapped.get("imdb_votes"),
+            "imdb_rating": final_rating,
+            "imdb_votes": final_votes,
+            "rating_source": rating_source,
             "genres": final_genres,
             "plot": final_plot,
             "director": mapped.get("director"),
@@ -424,7 +465,7 @@ def match_movie(row: dict, client: httpx.Client | None = None) -> dict:
             "poster_local_path": local_poster,
         },
     )
-    return {"id": row["id"], "status": "matched"}
+    return {"id": row["id"], "status": "matched", "rating_source": rating_source}
 
 
 def _propagate_series(series_key: str, source_id: int):
@@ -445,9 +486,9 @@ def _propagate_series(series_key: str, source_id: int):
     conn.close()
 
 
-def match_all(rows: list, on_progress=None, max_workers: int = 6) -> dict:
+def match_all(rows: list, on_progress=None, on_stats=None, max_workers: int = 6) -> dict:
     """Match a batch of rows concurrently; TV episodes sharing a series_key are looked up once."""
-    stats = {"matched": 0, "unmatched": 0, "error": 0, "stopped_reason": None}
+    stats = {"matched": 0, "unmatched": 0, "error": 0, "imdb_rated": 0, "tmdb_rated": 0, "stopped_reason": None}
     if not rows:
         return stats
 
@@ -477,10 +518,18 @@ def match_all(rows: list, on_progress=None, max_workers: int = 6) -> dict:
                 except Exception as exc:  # noqa: BLE001
                     result = {"id": row["id"], "status": "error", "error_message": str(exc)}
                 status = result["status"]
+                src = result.get("rating_source")
                 stats[status] = stats.get(status, 0) + 1
+                if status == "matched" and src == "imdb":
+                    stats["imdb_rated"] += 1
+                elif status == "matched" and src == "tmdb":
+                    stats["tmdb_rated"] += 1
                 completed += 1
+                name = row.get("parsed_title") or row.get("file_name") or ""
                 if on_progress:
-                    on_progress(completed, total, row.get("parsed_title") or row.get("file_name") or "")
+                    on_progress(completed, total, name)
+                if on_stats:
+                    on_stats(dict(stats), completed, total, name)
 
                 if result.get("auth_failed"):
                     stats["stopped_reason"] = result.get("error_message") or "OMDb daily limit reached or key rejected"
@@ -494,8 +543,15 @@ def match_all(rows: list, on_progress=None, max_workers: int = 6) -> dict:
                     _propagate_series(series_key, row["id"])
                     for sib in series_siblings[series_key]:
                         stats[status] = stats.get(status, 0) + 1
+                        if status == "matched" and src == "imdb":
+                            stats["imdb_rated"] += 1
+                        elif status == "matched" and src == "tmdb":
+                            stats["tmdb_rated"] += 1
                         completed += 1
+                        sib_name = sib.get("parsed_title") or sib.get("file_name") or ""
                         if on_progress:
-                            on_progress(completed, total, sib.get("parsed_title") or sib.get("file_name") or "")
+                            on_progress(completed, total, sib_name)
+                        if on_stats:
+                            on_stats(dict(stats), completed, total, sib_name)
 
     return stats

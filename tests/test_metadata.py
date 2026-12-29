@@ -118,3 +118,45 @@ def test_match_all_stops_immediately_on_401():
 
     assert stats["stopped_reason"] == "OMDb daily limit reached or key rejected"
     assert stats["error"] == 1
+
+
+def test_match_movie_falls_back_to_tmdb_rating_when_omdb_exhausted():
+    import httpx
+    from metadata import match_movie
+
+    req = httpx.Request("GET", "https://www.omdbapi.com/?apikey=lim&t=Dune")
+    resp = httpx.Response(401, request=req)
+    err = httpx.HTTPStatusError("401 Unauthorized", request=req, response=resp)
+
+    tmdb_hit = {
+        "tmdb_id": 438631,
+        "imdb_id": "tt1160419",
+        "title": "Dune",
+        "year": 2021,
+        "rating": 7.8,
+        "votes": 12000,
+        "plot": "A noble family becomes embroiled in a war for control.",
+        "genres": "Sci-Fi, Adventure",
+        "poster_path": "/d5NXSklXo0qyIYkgV94XAgMIckC.jpg",
+    }
+    row = {"id": 99, "parsed_title": "Dune", "parsed_year": 2021, "file_path": r"G:\Movies\Dune.mp4"}
+    captured = {}
+
+    def fake_update(mid, data):
+        captured.update(data)
+
+    with (
+        patch("metadata._get_api_keys", return_value={"omdb": "limited", "tmdb": "tmdbtoken"}),
+        patch("metadata.get_omdb_quota", return_value={"used": 1000, "limit": 1000, "remaining": 0, "exhausted": True}),
+        patch("metadata._query_omdb", side_effect=err),
+        patch("metadata._tmdb_search", return_value=tmdb_hit),
+        patch("metadata._fetch_poster", return_value="tt1160419"),
+        patch("metadata.update_movie", side_effect=fake_update),
+    ):
+        res = match_movie(row)
+
+    assert res["status"] == "matched"
+    assert res["rating_source"] == "tmdb"
+    assert captured["imdb_rating"] == 7.8
+    assert captured["rating_source"] == "tmdb"
+    assert captured["title"] == "Dune"

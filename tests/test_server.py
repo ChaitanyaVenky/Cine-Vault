@@ -38,6 +38,9 @@ def test_library_returns_items_with_moods_and_stats():
     assert titles["Superbad"]["mood"] == "feelgood"
     assert data["stats"]["total"] == 2
     assert any(m["key"] == "other" for m in data["moods"])
+    assert "quota" in data
+    assert data["quota"]["omdb_limit"] == 1000
+    assert "omdb_remaining" in data["quota"]
 
 
 def test_state_endpoint_persists_watched_and_favorite():

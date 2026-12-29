@@ -20,8 +20,10 @@ from starlette.staticfiles import StaticFiles
 
 from actions import open_folder_in_explorer, pick_folder
 from database import (
+    clear_omdb_exhausted,
     get_movie,
     get_movies,
+    get_omdb_quota,
     get_settings,
     init_db,
     prune_missing_in_folder,
@@ -42,7 +44,35 @@ WEB_DIR = _BUNDLE / "web"
 PORT = int(os.getenv("MOVIE_PORT", "8508"))
 
 _scan_lock = threading.Lock()
-_scan_state = {"running": False, "phase": "idle", "done": 0, "total": 0, "message": "", "error": None}
+_scan_state = {
+    "running": False,
+    "phase": "idle",
+    "done": 0,
+    "total": 0,
+    "matched": 0,
+    "unmatched": 0,
+    "errors": 0,
+    "remaining": 0,
+    "imdb_rated": 0,
+    "tmdb_rated": 0,
+    "message": "",
+    "error": None,
+}
+
+
+def _quota_payload() -> dict:
+    keys = _get_api_keys()
+    q = get_omdb_quota()
+    return {
+        "omdb_used": q["used"],
+        "omdb_limit": q["limit"],
+        "omdb_remaining": q["remaining"],
+        "omdb_exhausted": q["exhausted"],
+        "omdb_date": q["date"],
+        "has_omdb": bool(keys.get("omdb")),
+        "has_tmdb": bool(keys.get("tmdb")),
+        "unlimited_tmdb": bool(keys.get("tmdb")),
+    }
 
 
 def _set_scan(**kwargs):
@@ -66,14 +96,18 @@ def _json_error(message: str, status: int = 400):
 
 def _scan_worker(folder: str):
     try:
-        _set_scan(running=True, phase="scanning", done=0, total=0, message="Looking for movie files…", error=None)
+        _set_scan(
+            running=True, phase="scanning", done=0, total=0,
+            matched=0, unmatched=0, errors=0, remaining=0, imdb_rated=0, tmdb_rated=0,
+            message="Looking for movie files…", error=None,
+        )
         norm = normalize_path(folder)
         candidates = discover_video_files(norm)
         total = len(candidates)
         if total == 0:
             _set_scan(running=False, phase="done", message="No movie files found (minimum 50 MB).")
             return
-        _set_scan(total=total, message=f"Indexing {total} files…")
+        _set_scan(total=total, remaining=total, message=f"Indexing {total} files…")
         found: set[str] = set()
         for i, c in enumerate(candidates, 1):
             found.add(c["file_path"])
@@ -82,30 +116,47 @@ def _scan_worker(folder: str):
                 media_type=c["media_type"], series_key=c["series_key"], season=c["season"],
                 episode=c["episode"], resolution=c["resolution"],
             )
-            _set_scan(done=i)
+            _set_scan(done=i, remaining=max(0, total - i))
         removed = prune_missing_in_folder(norm, found)
         set_settings("last_folder", norm)
 
         to_fetch = missing_metadata_rows_on_disk(get_movies(folder_path=norm))
         if to_fetch:
-            _set_scan(phase="fetching", done=0, total=len(to_fetch), message="Fetching ratings, genres & synopses…")
+            _set_scan(
+                phase="fetching", done=0, total=len(to_fetch), remaining=len(to_fetch),
+                message="Fetching ratings, genres & synopses…",
+            )
 
-            def on_progress(done, count, name):
-                _set_scan(done=done, total=count, message=f"Fetching info… {name}")
+            def on_stats(s, done, count, name):
+                _set_scan(
+                    done=done,
+                    total=count,
+                    remaining=max(0, count - done),
+                    matched=s.get("matched", 0),
+                    unmatched=s.get("unmatched", 0),
+                    errors=s.get("error", 0),
+                    imdb_rated=s.get("imdb_rated", 0),
+                    tmdb_rated=s.get("tmdb_rated", 0),
+                    message=f"Rating… {name}",
+                )
 
-            stats = match_all(to_fetch, on_progress=on_progress)
+            stats = match_all(to_fetch, on_stats=on_stats)
             if stats.get("stopped_reason"):
-                msg = f"{stats['stopped_reason']} — matched {stats['matched']} before stopping"
+                msg = f"{stats['stopped_reason']} — rated {stats['matched']} before stopping"
                 _set_scan(running=False, phase="error", error=stats["stopped_reason"], message=msg)
                 return
-            msg = f"Scanned {total} files · matched {stats['matched']} · unmatched {stats['unmatched']}"
+            msg = f"Scanned {total} files · rated {stats['matched']} · unmatched {stats['unmatched']}"
+            if stats.get("tmdb_rated") and stats.get("imdb_rated"):
+                msg += f" ({stats['imdb_rated']} IMDb, {stats['tmdb_rated']} TMDb)"
+            elif stats.get("tmdb_rated"):
+                msg += " (TMDb unlimited)"
             if stats.get("error"):
                 msg += f" · errors {stats['error']}"
         else:
             msg = f"Found {total} titles — everything is up to date"
         if removed:
             msg += f" · removed {removed} deleted"
-        _set_scan(running=False, phase="done", message=msg)
+        _set_scan(running=False, phase="done", remaining=0, message=msg)
     except Exception as exc:  # surface to UI instead of dying silently
         _set_scan(running=False, phase="error", error=str(exc), message=f"Scan failed: {exc}")
 
@@ -123,13 +174,15 @@ async def favicon(_request):
 async def api_library(_request):
     rows, folder = _active_rows()
     items = build_items(rows)
+    keys = _get_api_keys()
     return JSONResponse({
         "folder": folder or "",
         "items": items,
         "stats": library_stats(items),
         "moods": mood_catalog(),
         "missing": len(missing_metadata_rows_on_disk(rows)),
-        "has_keys": bool(_get_api_keys().get("omdb")),
+        "has_keys": bool(keys.get("omdb") or keys.get("tmdb")),
+        "quota": _quota_payload(),
     })
 
 
@@ -192,25 +245,45 @@ async def api_fetch_missing(_request):
     with _scan_lock:
         if _scan_state["running"]:
             return _json_error("A scan is already running.", 409)
-        _scan_state.update(running=True, phase="fetching", done=0, total=0, message="Starting…", error=None)
+        _scan_state.update(
+            running=True, phase="fetching", done=0, total=0,
+            matched=0, unmatched=0, errors=0, remaining=0, imdb_rated=0, tmdb_rated=0,
+            message="Starting…", error=None,
+        )
     rows, _folder = _active_rows()
     to_fetch = missing_metadata_rows_on_disk(rows)
 
     def worker():
         try:
             if not to_fetch:
-                _set_scan(running=False, phase="done", message="Everything is up to date")
+                _set_scan(running=False, phase="done", remaining=0, message="Everything is up to date")
                 return
+            _set_scan(total=len(to_fetch), remaining=len(to_fetch))
 
-            def on_progress(done, count, name):
-                _set_scan(done=done, total=count, message=f"Fetching info… {name}")
+            def on_stats(s, done, count, name):
+                _set_scan(
+                    done=done,
+                    total=count,
+                    remaining=max(0, count - done),
+                    matched=s.get("matched", 0),
+                    unmatched=s.get("unmatched", 0),
+                    errors=s.get("error", 0),
+                    imdb_rated=s.get("imdb_rated", 0),
+                    tmdb_rated=s.get("tmdb_rated", 0),
+                    message=f"Rating… {name}",
+                )
 
-            stats = match_all(to_fetch, on_progress=on_progress)
+            stats = match_all(to_fetch, on_stats=on_stats)
             if stats.get("stopped_reason"):
-                msg = f"{stats['stopped_reason']} — matched {stats['matched']} before stopping"
+                msg = f"{stats['stopped_reason']} — rated {stats['matched']} before stopping"
                 _set_scan(running=False, phase="error", error=stats["stopped_reason"], message=msg)
                 return
-            _set_scan(running=False, phase="done", message=f"Updated {stats['matched']} titles")
+            msg = f"Updated {stats['matched']} titles"
+            if stats.get("tmdb_rated") and stats.get("imdb_rated"):
+                msg += f" ({stats['imdb_rated']} IMDb, {stats['tmdb_rated']} TMDb)"
+            elif stats.get("tmdb_rated"):
+                msg += " (TMDb unlimited)"
+            _set_scan(running=False, phase="done", remaining=0, message=msg)
         except Exception as exc:
             _set_scan(running=False, phase="error", error=str(exc), message=f"Failed: {exc}")
 
@@ -220,7 +293,9 @@ async def api_fetch_missing(_request):
 
 async def api_scan_status(_request):
     with _scan_lock:
-        return JSONResponse(dict(_scan_state))
+        payload = dict(_scan_state)
+    payload["quota"] = _quota_payload()
+    return JSONResponse(payload)
 
 
 async def api_settings_get(_request):
@@ -229,6 +304,7 @@ async def api_settings_get(_request):
         "omdb_set": bool(keys.get("omdb")), "tmdb_set": bool(keys.get("tmdb")),
         # Served only on 127.0.0.1 so the user can see/copy the keys they saved.
         "omdb": keys.get("omdb") or "", "tmdb": keys.get("tmdb") or "",
+        "quota": _quota_payload(),
     })
 
 
@@ -248,13 +324,16 @@ async def api_settings_post(request):
     omdb = (body.get("omdb") or "").strip() if isinstance(body.get("omdb"), str) else ""
     tmdb = (body.get("tmdb") or "").strip() if isinstance(body.get("tmdb"), str) else ""
     if omdb:
+        prev_omdb = _get_api_keys().get("omdb") or ""
         error = await run_in_threadpool(_check_omdb_key, omdb)
         if error:
             return _json_error(error)
         set_settings("omdb", omdb)
+        if omdb != prev_omdb:
+            clear_omdb_exhausted()
     if tmdb:
         set_settings("tmdb", tmdb)
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "quota": _quota_payload()})
 
 routes = [
     Route("/", index),

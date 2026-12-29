@@ -11,6 +11,7 @@ def _movie_item(m: dict) -> dict:
         "title": m.get("title") or m.get("parsed_title") or "Unknown title",
         "year": m.get("year") or m.get("parsed_year"),
         "rating": m.get("imdb_rating") if isinstance(m.get("imdb_rating"), (int, float)) else None,
+        "rating_source": m.get("rating_source") or ("imdb" if isinstance(m.get("imdb_rating"), (int, float)) else None),
         "votes": m.get("imdb_votes"),
         "genres": split_genres(m.get("genres")),
         "plot": m.get("plot") or "",

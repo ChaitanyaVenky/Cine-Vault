@@ -1,1 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="19" fill="#FF5B37"/><text x="50" y="45" text-anchor="middle" font-family="Arial Black, Segoe UI Black, sans-serif" font-weight="900" font-size="21" letter-spacing="-0.4" fill="#0C0D12">CINE</text><text x="50" y="69" text-anchor="middle" font-family="Arial Black, Segoe UI Black, sans-serif" font-weight="900" font-size="21" letter-spacing="-0.4" fill="#F7F5F0">VAULT</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="CineVault">
+  <defs>
+    <linearGradient id="cv-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF724C"/>
+      <stop offset="100%" stop-color="#E83E20"/>
+    </linearGradient>
+    <clipPath id="cv-clip">
+      <rect width="100" height="100" rx="22"/>
+    </clipPath>
+    <mask id="cv-dial">
+      <rect width="100" height="100" fill="#fff"/>
+      <rect x="46.6" y="10" width="6.8" height="11.5" rx="3" fill="#000"/>
+      <rect x="46.6" y="78.5" width="6.8" height="11.5" rx="3" fill="#000"/>
+      <rect x="10" y="46.6" width="11.5" height="6.8" rx="3" fill="#000"/>
+      <rect x="78.5" y="46.6" width="11.5" height="6.8" rx="3" fill="#000"/>
+    </mask>
+  </defs>
+  <g clip-path="url(#cv-clip)">
+    <rect width="100" height="100" fill="url(#cv-bg)"/>
+    <ellipse cx="50" cy="-2" rx="60" ry="44" fill="#ffffff" opacity="0.14"/>
+    <circle cx="50" cy="50" r="35.5" fill="#101118" mask="url(#cv-dial)"/>
+    <circle cx="50" cy="50" r="27" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.6"/>
+    <path d="M41.5 36.4 L65.2 50 L41.5 63.6 Z" fill="#F7F5F0" stroke="#F7F5F0" stroke-width="4.6" stroke-linejoin="round"/>
+  </g>
+</svg>
