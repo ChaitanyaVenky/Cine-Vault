@@ -1,7 +1,7 @@
 [Setup]
 AppId={{6F1C2B7A-5D3E-4B8A-9C41-0A1B2C3D4E5F}
 AppName=CineVault
-AppVersion=1.2.0
+AppVersion=1.2.1
 AppPublisher=CineVault
 DefaultDirName={autopf}\CineVault
 DefaultGroupName=CineVault
